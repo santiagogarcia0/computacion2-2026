@@ -20,11 +20,12 @@ class WorkerPool:
 
         self.worker_count = worker_count
 
-        self.workers = []
+        self.workers: list[asyncio.Task[None]] = []
 
     async def start(self):
 
         print(f"Iniciando {self.worker_count} workers...")
+        task_manager.accepting_tasks = True
 
         for i in range(self.worker_count):
 
@@ -40,12 +41,14 @@ class WorkerPool:
 
             task_id = await task_manager.queue.get()
 
+            if task_id is None:
+                task_manager.queue.task_done()
+                return
+
             task = task_manager.get_task(task_id)
 
-            if task is None:
-                continue
-
-            if task.status == TaskStatus.CANCELLED:
+            if task is None or task.status == TaskStatus.CANCELLED:
+                task_manager.queue.task_done()
                 continue
 
             try:
@@ -99,6 +102,33 @@ class WorkerPool:
                 )
 
                 task_manager.queue.task_done()
+
+    async def shutdown(self, timeout: float):
+        """Stop accepting tasks and drain active work before stopping workers."""
+        task_manager.accepting_tasks = False
+
+        for task in task_manager.list_tasks():
+            if task.status == TaskStatus.PENDING:
+                task.status = TaskStatus.CANCELLED
+                task.error = "Cancelada por apagado del servidor"
+                task.finished_at = datetime.utcnow()
+
+        for _ in self.workers:
+            task_manager.queue.put_nowait(None)
+
+        running = list(task_manager.running_coroutines.values())
+        if running:
+            _, pending = await asyncio.wait(running, timeout=timeout)
+
+            for execution_task in pending:
+                execution_task.cancel()
+
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        if self.workers:
+            await asyncio.gather(*self.workers)
+            self.workers.clear()
 
     async def execute_task(self, task):
         """

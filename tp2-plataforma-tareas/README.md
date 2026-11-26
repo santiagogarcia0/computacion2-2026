@@ -88,6 +88,8 @@ tiempo empleado
 - hashear
 Tarea CPU-bound que aplica SHA-256 múltiples veces.
 Se ejecuta mediante asyncio.to_thread() para evitar bloquear el event loop.
+Esto mantiene libre el event loop, pero no implica paralelismo de código Python:
+los threads comparten el GIL y no ejecutan bytecode Python en paralelo.
 
 API
 - Crear tarea:
@@ -126,6 +128,9 @@ curl -X POST "http://127.0.0.1:8000/tareas" \
  
 * Consultar tarea: curl http://127.0.0.1:8000/tareas/ID
 
+* Cancelar una tarea: curl -X DELETE http://127.0.0.1:8000/tareas/ID
+  Devuelve 409 si la tarea ya está completada, fallida o cancelada.
+
 Decisiones de diseño
 ¿Por qué asyncio.Queue y no queue.Queue?
 Elegí asyncio.Queue porque todo el sistema está basado en corrutinas.
@@ -137,6 +142,11 @@ Si hubiera utilizado queue.Queue, los workers podrían bloquear el hilo principa
 Las tareas de hash se ejecutan mediante: asyncio.to_thread()
 Esto mueve el cálculo a un thread separado.
 De esta forma el event loop queda libre para seguir atendiendo peticiones HTTP.
+El GIL (Global Interpreter Lock) limita a un thread a ejecutar bytecode Python
+a la vez. Por eso `to_thread` evita bloquear el event loop, pero no acelera
+necesariamente el cálculo CPU-bound ni proporciona paralelismo real para Python.
+Para paralelismo de CPU se podría usar `ProcessPoolExecutor`, con el costo de
+crear procesos y serializar datos.
 
 ¿Cómo implementé la cancelación?
 Cada tarea en ejecución queda registrada dentro del TaskManager.
@@ -147,6 +157,7 @@ DELETE /tareas/{id}
 se busca la corrutina asociada y se ejecuta:
 task.cancel()
 Luego la tarea pasa al estado cancelada
+Si ya está en un estado final, se responde 409 y se conserva su resultado.
 
 ¿Qué pasa si un worker lanza una excepción?
 Cada worker tiene manejo de excepciones mediante:
@@ -163,28 +174,49 @@ Si ocurre un error:
 De esta manera una tarea defectuosa no rompe todo el sistema.
 
 MEDICIONES
+
+Las mediciones se pueden repetir contra la API. Para habilitar temporalmente
+los endpoints de prueba de event loop:
+
+```bash
+TP2_ENABLE_BENCHMARK_ENDPOINTS=1 docker compose up --build -d
+docker compose exec -T api python scripts/measurements.py --measurement io
+docker compose exec -T api python scripts/measurements.py --measurement event-loop
+docker compose exec -T api python scripts/measurements.py --measurement pool
+```
+
+En PowerShell, antes de `docker compose up`, usar:
+`$env:TP2_ENABLE_BENCHMARK_ENDPOINTS="1"`.
+Los endpoints `/prueba-bloqueo` y `/prueba-executor` solo se registran cuando
+esa variable está habilitada. Por seguridad, permanecen desactivados por defecto.
+
+El script `scripts/measurements.py` informa los tiempos medidos en esa ejecución.
+En la medición I/O espera cada una de las 20 tareas de una URL antes de enviar la
+siguiente y luego compara ese tiempo con una tarea que descarga las 20 URLs a la
+vez. Se pueden indicar URLs propias repitiendo `--url URL`.
+
 - Medición 1 - Concurrencia I/O
 
-Se descargaron 20 URLs de forma secuencial y luego de forma concurrente.
+Corrida reproducible contra la API en WSL Ubuntu, usando 20 veces
+`https://example.com`:
 
-Resultados
-        Método	                 Tiempo
-        Secuencial	             8.39 s
-        Concurrente	             1.37 s
-        Speedup                  6.11x
+| Método | Tiempo |
+|---|---:|
+| 20 tareas de una URL, enviadas y esperadas secuencialmente | 5.353 s |
+| 1 tarea con 20 URLs descargadas concurrentemente | 0.412 s |
+| Speedup | 13.00x |
 
-Conclusión
-Las tareas I/O-bound se benefician mucho de la concurrencia. Mientras una descarga espera datos de la red, el event loop puede continuar trabajando con otras.
+El speedup y los tiempos varían según la red y las URLs; el script calcula los
+valores de cada corrida. Estos valores reemplazan la medición anterior con
+`aiohttp` fuera de la API.
 
 - Medición 2 - Event loop bloqueado
-Se ejecutó una tarea CPU-bound pesada.
+Se ejecuta el mismo hash pesado (50 millones de iteraciones) mediante dos rutas:
 
-Sin executor
-Operación	TiempoPOST /prueba-bloqueo	39.825 s
-GET /tareas	38.414 s
-Con executor (asyncio.to_thread)
-Operación	TiempoPOST /prueba-executor	39.766 s
-GET /tareas	0.125 s
+| Implementación | POST hash | GET /tareas concurrente |
+|---|---:|---:|
+| Sin executor | 34.939 s | 34.839 s |
+| Con `asyncio.to_thread` | 31.887 s | 0.015 s |
 
 Conclusión
 Cuando el cálculo corre directamente dentro de una corrutina, bloquea el event loop.
@@ -194,18 +226,19 @@ asyncio.to_thread()
 el cálculo tarda lo mismo, pero la API continúa respondiendo normalmente.
 
 Esta fue una de las diferencias más interesantes observadas durante el trabajo.
+Son mediciones de una corrida del script en WSL Ubuntu; los tiempos varían según
+la máquina. `to_thread` permite que responda el event loop, pero el GIL impide
+interpretar esto como paralelismo real del cálculo Python.
 
 Medición 3 - Techo del pool
-Pool configurado con:
-WorkerPool(worker_count=4)
-Todas las tareas duraban 10 segundos.
+Pool configurado con 4 workers. Todas las tareas duraban 10 segundos.
 
-Resultados
-Cantidad de tareas	 Tiempo
-        4	          11 s
-        8	          23 s
-        16	          42 s
-        32	          84 s
+| Cantidad de tareas | Tiempo |
+|---:|---:|
+| 4 | 10.250 s |
+| 8 | 20.211 s |
+| 16 | 40.099 s |
+| 32 | 80.261 s |
 
 Conclusión
 El tiempo aumenta casi linealmente con la cantidad de tareas.
@@ -244,6 +277,11 @@ SIGINT, SIGTERM
 se genera automáticamente un archivo: estado_<timestamp>.json
 dentro de: dumps/
 
+Durante el apagado no se aceptan nuevas tareas; las tareas pendientes se marcan
+canceladas, las que están ejecutándose tienen hasta
+`TP2_SHUTDOWN_TIMEOUT_SECONDS` segundos para terminar y luego se cancelan antes
+de guardar el JSON. El valor predeterminado del límite es 10 segundos.
+
 Además, al iniciar la aplicación se informa por log si existen dumps previos.
 
 Cómo ejecutar el proyecto
@@ -258,7 +296,8 @@ LIMITACIONES CONOCIDAS
 El estado vive únicamente en memoria.
 No existe base de datos.
 Si se reinicia la aplicación, las tareas en ejecución se pierden.
-Las tareas CPU-bound enviadas a threads pueden seguir ejecutándose aunque la tarea haya sido marcada como cancelada.
+Cancelar la espera de `asyncio.to_thread` no puede detener el thread que ya está
+ejecutando el hash; ese cálculo puede continuar hasta terminar.
 No existe límite de tamaño para la cola de tareas.
 
 LO QUE APRENDÍ

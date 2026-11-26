@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -19,15 +20,25 @@ async def lifespan(app: FastAPI):
 
     report_previous_dumps()
 
+    shutdown_timeout = float(
+        os.getenv("TP2_SHUTDOWN_TIMEOUT_SECONDS", "10")
+    )
     await worker_pool.start()
 
-    yield
+    try:
+        yield
+    finally:
+        print("Deteniendo workers...")
 
-    print("Guardando estado...")
+        try:
+            await worker_pool.shutdown(
+                timeout=shutdown_timeout
+            )
+        finally:
+            print("Guardando estado...")
+            await save_state()
 
-    await save_state()
-
-    print("Shutdown...")
+        print("Shutdown...")
 
 
 # =====================================
@@ -45,6 +56,15 @@ app = FastAPI(
 
 app.include_router(tareas_router)
 app.include_router(stats_router)
+
+if os.getenv("TP2_ENABLE_BENCHMARK_ENDPOINTS", "").lower() in {
+    "1",
+    "true",
+    "yes"
+}:
+    from app.api.benchmark import router as benchmark_router
+
+    app.include_router(benchmark_router)
 
 
 # =====================================

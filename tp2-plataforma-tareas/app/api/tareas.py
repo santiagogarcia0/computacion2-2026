@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException
 
 from app.core.container import task_manager
+from app.core.task_manager import TaskManagerShuttingDownError
 from app.models.schemas import TaskCreateRequest
 from app.models.task import TaskStatus
 
@@ -10,11 +11,17 @@ router = APIRouter()
 @router.post("/tareas")
 async def create_task(request: TaskCreateRequest):
 
-    task = await task_manager.create_task(
-        task_type=request.type,
-        payload=request.payload,
-        timeout=request.timeout
-    )
+    try:
+        task = await task_manager.create_task(
+            task_type=request.type,
+            payload=request.payload,
+            timeout=request.timeout
+        )
+    except TaskManagerShuttingDownError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="El servidor está apagándose y no acepta tareas nuevas"
+        ) from error
 
     return {
         "id": task.id,
@@ -61,42 +68,24 @@ async def get_task(task_id: str):
 @router.delete("/tareas/{task_id}")
 async def cancel_task(task_id: str):
 
-    success = await task_manager.cancel_task(
+    result = await task_manager.cancel_task(
         task_id
     )
 
-    if not success:
+    if result is None:
+
         raise HTTPException(
             status_code=404,
             detail="Tarea no encontrada"
         )
 
+    if result == "FINAL_STATE":
+
+        raise HTTPException(
+            status_code=409,
+            detail="La tarea ya finalizó y no puede cancelarse"
+        )
+
     return {
         "mensaje": "Tarea cancelada"
     }
-
-
-""" ENDPOINTS DE PRUEBA
-
-from scripts.hash_sin_executor import hash_pesado_sin_executor
-@router.post("/prueba-bloqueo")
-async def prueba_bloqueo():
-
-    await hash_pesado_sin_executor()
-
-    return {
-        "resultado": "terminado"
-    }
-
-
-from scripts.hash_con_executor import (
-    hash_pesado_con_executor
-)
-@router.post("/prueba-executor")
-async def prueba_executor():
-
-    await hash_pesado_con_executor()
-
-    return {
-        "resultado": "terminado"
-    }"""

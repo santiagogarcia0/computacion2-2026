@@ -9,6 +9,10 @@ services:
     ports:
       - "8000:8000"
 
+    environment:
+      TP2_ENABLE_BENCHMARK_ENDPOINTS: ${TP2_ENABLE_BENCHMARK_ENDPOINTS:-0}
+      TP2_SHUTDOWN_TIMEOUT_SECONDS: ${TP2_SHUTDOWN_TIMEOUT_SECONDS:-10}
+
     volumes:
       - ./dumps:/app/dumps
 
